@@ -52,8 +52,28 @@ button:disabled {
 .app {
   max-width: 1120px;
   margin: 0 auto;
-  padding: 28px 20px 64px;
+  padding: 28px 20px 72px;
 }
+
+.repo-link {
+  position: fixed;
+  left: 12px;
+  bottom: 12px;
+  z-index: 5;
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  color: var(--ink);
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  text-decoration: none;
+}
+
+.repo-link:hover { color: var(--keep); }
+
+.repo-link svg { display: block; }
 
 header h1 {
   margin: 0;
@@ -158,6 +178,8 @@ input[type="number"] {
   background: #2a241e;
   overflow: hidden;
   cursor: pointer;
+  touch-action: none;
+  user-select: none;
 }
 
 .keep, .hole {

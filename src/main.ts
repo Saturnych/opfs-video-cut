@@ -12,9 +12,24 @@ import {
   type Timeline,
 } from './lib/edl';
 import { formatBytes, formatMs, formatTime } from './lib/format';
+import {
+  GOP_FRAME_BYTES_PER_PIXEL,
+  deviceMemoryGibFrom,
+} from './lib/frame-budget';
+import { normalizeKeyframes, preciseFrameRefusal } from './lib/plan';
 import type { PlanDescription } from './media/describe';
 import type { MediaInfo } from './media/inspect';
 import { decidePlayback } from './lib/preview';
+import {
+  beginScrub,
+  endScrub,
+  idleScrub,
+  moveScrub,
+  settleScrub,
+  type IssuedSeek,
+  type ScrubState,
+  type ScrubStep,
+} from './lib/scrub';
 
 const backend = new EditorBackend();
 const appQuery = document.querySelector<HTMLDivElement>('#app');
@@ -33,6 +48,7 @@ const state: {
   error: string | null;
   exportResult: ExportResult | null;
   bench: string;
+  frameRefusal: string | null;
 } = {
   file: null,
   info: null,
@@ -45,7 +61,12 @@ const state: {
   error: null,
   exportResult: null,
   bench: '',
+  frameRefusal: null,
 };
+
+let scrub: ScrubState = idleScrub();
+let scrubPreview: number | null = null;
+let applyingSeek = false;
 
 app.innerHTML = `
   <div class="app">
@@ -126,6 +147,18 @@ app.innerHTML = `
       <label class="check"><input data-bench-drop type="checkbox" checked /> Удалить файл после замера</label>
     </div>
     <pre data-bench hidden></pre>
+    <a
+      class="repo-link"
+      data-repo
+      href="https://github.com/Saturnych/opfs-video-cut"
+      target="_blank"
+      rel="noopener noreferrer"
+      aria-label="Репозиторий на GitHub"
+    >
+      <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true">
+        <path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"/>
+      </svg>
+    </a>
   </div>
 `;
 
@@ -172,11 +205,14 @@ $('[data-bench-1gb]').addEventListener('click', () => {
   $<HTMLInputElement>('[data-bench-size]').value = '1024';
   void runBench(1024 * 1024 * 1024);
 });
-$('[data-source-bar]').addEventListener('click', (event) => seekFromBar(event, 'source'));
-$('[data-output-bar]').addEventListener('click', (event) => seekFromBar(event, 'output'));
+bindScrub('[data-source-bar]', 'source');
+bindScrub('[data-output-bar]', 'output');
 
 video.addEventListener('play', () => requestAnimationFrame(tick));
 video.addEventListener('seeked', () => {
+  if (applyingSeek) return;
+  if (scrub.inFlight) applyScrubStep(settleScrub(scrub));
+  if (!scrub.inFlight && !scrub.dragging) scrubPreview = null;
   if (!state.timeline) return;
   renderTimes();
 });
@@ -220,7 +256,7 @@ function tick(): void {
 }
 
 function togglePlay(): void {
-  if (!state.file) return;
+  if (!state.file || scrub.dragging) return;
   if (video.paused) {
     settlePlayhead();
     void video.play();
@@ -279,11 +315,15 @@ async function loadFile(file: File): Promise<void> {
 }
 
 async function refreshPlan(): Promise<void> {
-  if (!state.file || !state.timeline) return;
+  if (!state.file || !state.timeline) {
+    state.frameRefusal = null;
+    return;
+  }
   const started = performance.now();
   try {
     state.plan = await backend.plan(state.file, state.timeline);
     state.planMs = performance.now() - started;
+    state.frameRefusal = frameRefusalForCurrent();
     render();
   } catch (error) {
     state.planMs = performance.now() - started;
@@ -381,23 +421,113 @@ async function runBench(bytes: number): Promise<void> {
   }
 }
 
-function seekFromBar(event: Event, kind: 'source' | 'output'): void {
-  if (!state.info || !state.timeline) return;
+function bindScrub(selector: string, kind: 'source' | 'output'): void {
+  const bar = $<HTMLElement>(selector);
+  let armed = false;
+  bar.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return;
+    if (sourceTimeAt(kind, event) == null) return;
+    event.preventDefault();
+    bar.setPointerCapture(event.pointerId);
+    armed = true;
+  });
+  bar.addEventListener('pointermove', (event) => {
+    if (!armed && !scrub.dragging) return;
+    if (event.pointerType === 'mouse' && event.buttons === 0) return;
+    const time = sourceTimeAt(kind, event);
+    if (time == null) return;
+    scrubPreview = time;
+    if (!scrub.dragging) applyScrubStep(beginScrub(scrub, !video.paused));
+    applyScrubStep(moveScrub(scrub, time, typeof video.fastSeek === 'function', state.plan?.keyframeTimes ?? null));
+    renderTimes();
+  });
+  const finish = (event: PointerEvent) => {
+    if (!armed && !scrub.dragging) return;
+    armed = false;
+    const time = sourceTimeAt(kind, event);
+    if (scrub.dragging) {
+      if (time == null) {
+        scrubPreview = null;
+        applyScrubStep(endScrub(scrub, Number.NaN));
+        return;
+      }
+      scrubPreview = time;
+      applyScrubStep(endScrub(scrub, time));
+      renderTimes();
+      return;
+    }
+    if (time == null) return;
+    applyScrubStep(endScrub(beginScrub(scrub, false).state, time));
+  };
+  bar.addEventListener('pointerup', finish);
+  bar.addEventListener('pointercancel', finish);
+}
+
+function sourceTimeAt(kind: 'source' | 'output', event: PointerEvent): number | null {
+  if (!state.info || !state.timeline) return null;
   const bar = event.currentTarget as HTMLElement;
-  const mouse = event as MouseEvent;
-  const ratio = Math.min(1, Math.max(0, mouse.offsetX / bar.clientWidth));
+  const rect = bar.getBoundingClientRect();
+  const ratio = rect.width > 0 ? Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)) : 0;
   if (kind === 'output') {
-    const time = ratio * timelineDuration(state.timeline);
-    const source = mapTimelineToSource(state.timeline, time);
-    if (source != null) video.currentTime = source;
-    return;
+    return mapTimelineToSource(state.timeline, ratio * timelineDuration(state.timeline));
   }
   let sourceTime = ratio * state.info.duration;
   if (mapSourceToTimeline(state.timeline, sourceTime) == null) {
     const next = nextKeepAfter(state.timeline, sourceTime);
     sourceTime = next ? next.sourceIn : (state.timeline.keeps.at(-1)?.sourceOut ?? 0);
   }
-  video.currentTime = sourceTime;
+  return sourceTime;
+}
+
+function applyScrubStep(step: ScrubStep): void {
+  scrub = step.state;
+  if (step.pause) video.pause();
+  if (step.seek) {
+    performSeek(step.seek);
+    return;
+  }
+  if (step.play) {
+    scrubPreview = null;
+    void video.play();
+  }
+  render();
+}
+
+function performSeek(seek: IssuedSeek): void {
+  if (seek.method === 'fastSeek' && typeof video.fastSeek !== 'function') {
+    applyScrubStep(settleScrub(scrub));
+    return;
+  }
+  applyingSeek = true;
+  try {
+    if (seek.method === 'fastSeek') video.fastSeek(seek.time);
+    else video.currentTime = seek.time;
+  } finally {
+    applyingSeek = false;
+  }
+  if (!video.seeking) applyScrubStep(settleScrub(scrub));
+}
+
+function displayedSourceTime(): number {
+  return scrubPreview ?? (video.currentTime || 0);
+}
+
+function frameRefusalForCurrent(): string | null {
+  const videoInfo = state.info?.video;
+  const times = state.plan?.keyframeTimes;
+  if (!state.timeline || !state.info || !videoInfo || !times?.length || !videoInfo.frameRate) return null;
+  try {
+    const index = normalizeKeyframes(times, state.info.duration);
+    return preciseFrameRefusal(state.timeline, index, {
+      width: videoInfo.codedWidth,
+      height: videoInfo.codedHeight,
+      bytesPerPixel: GOP_FRAME_BYTES_PER_PIXEL,
+      frameRate: videoInfo.frameRate,
+      deviceMemoryGib: deviceMemoryGibFrom(navigator),
+    });
+  } catch {
+    return null;
+  }
 }
 
 function render(): void {
@@ -422,7 +552,8 @@ function render(): void {
   report.textContent = JSON.stringify({
     cutMs: state.cutMs,
     planMs: state.planMs,
-    plan: state.plan,
+    plan: reportPlan(state.plan),
+    frameRefusal: state.frameRefusal,
     export: state.exportResult,
   }, null, 2);
   const bench = $<HTMLPreElement>('[data-bench]');
@@ -458,6 +589,7 @@ function renderMeta(): void {
   ];
   if (state.plan?.shrinkError) texts.push(state.plan.shrinkError);
   if (state.plan?.preciseError) texts.push(state.plan.preciseError);
+  if (state.frameRefusal) texts.push(state.frameRefusal);
   warnings.innerHTML = texts.map(() => '<li></li>').join('');
   warnings.querySelectorAll('li').forEach((item, index) => { item.textContent = texts[index]; });
 }
@@ -486,8 +618,9 @@ function renderBars(): void {
     output.append(segment('keep', cursor / outDuration, length / outDuration));
     cursor += length;
   }
-  source.append(playhead(video.currentTime / duration));
-  const mapped = mapSourceToTimeline(state.timeline, video.currentTime);
+  const shown = displayedSourceTime();
+  source.append(playhead(shown / duration));
+  const mapped = mapSourceToTimeline(state.timeline, shown);
   const timelineTime = mapped ?? 0;
   output.append(playhead(timelineTime / outDuration));
 }
@@ -508,15 +641,30 @@ function playhead(ratio: number): HTMLDivElement {
 }
 
 function renderTimes(): void {
-  const timelineTime = state.timeline ? mapSourceToTimeline(state.timeline, video.currentTime) : null;
+  const shown = displayedSourceTime();
+  const timelineTime = state.timeline ? mapSourceToTimeline(state.timeline, shown) : null;
   $('[data-tl-time]').textContent = formatTime(timelineTime ?? 0);
-  $('[data-src-time]').textContent = formatTime(video.currentTime || 0);
+  $('[data-src-time]').textContent = formatTime(shown);
   const snap = state.plan?.shrink;
   const snapText = snap
     ? `${formatMs(state.cutMs ?? 0)}; фактически ${snap.actualRemoved.toFixed(3)} с`
     : formatMs(state.cutMs ?? Number.NaN);
   $('[data-cut-ms]').textContent = state.cutMs == null ? '—' : snapText;
   if (state.timeline && state.info) renderBars();
+}
+
+function reportPlan(plan: PlanDescription | null): Omit<PlanDescription, 'keyframeTimes'> | null {
+  if (!plan) return null;
+  return {
+    shrink: plan.shrink,
+    shrinkError: plan.shrinkError,
+    precise: plan.precise,
+    preciseError: plan.preciseError,
+    keyframeCount: plan.keyframeCount,
+    indexMs: plan.indexMs,
+    bytesRead: plan.bytesRead,
+    uniqueBytesRead: plan.uniqueBytesRead,
+  };
 }
 
 function showError(error: unknown): void {

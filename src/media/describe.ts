@@ -12,6 +12,8 @@ export interface PlanDescription {
   precise: EditListPlan | null;
   preciseError: string | null;
   keyframeCount: number;
+  /** PTS ключевых кадров. Нужен дешёвой перемотке, в отчёт не копируется целиком. */
+  keyframeTimes: number[];
   indexMs: number;
   bytesRead: number;
   uniqueBytesRead: number;
@@ -55,6 +57,7 @@ export async function describePlans(file: Blob, timeline: Timeline): Promise<Pla
       precise,
       preciseError,
       keyframeCount: full.times.length,
+      keyframeTimes: full.times,
       indexMs,
       bytesRead: counter.rawBytes,
       uniqueBytesRead: counter.uniqueBytes,
@@ -71,6 +74,7 @@ function empty(message: string): PlanDescription {
     precise: null,
     preciseError: message,
     keyframeCount: 0,
+    keyframeTimes: [],
     indexMs: 0,
     bytesRead: 0,
     uniqueBytesRead: 0,

@@ -26,6 +26,11 @@ interface SaveFilePickerOptions extends OpenFilePickerOptions {
   suggestedName?: string;
 }
 
+interface Navigator {
+  /** Гигабайты, приближённо. В Firefox и Safari обычно нет. */
+  deviceMemory?: number;
+}
+
 interface Window {
   showOpenFilePicker?: (options?: OpenFilePickerOptions) => Promise<FileSystemFileHandle[]>;
   showSaveFilePicker?: (options?: SaveFilePickerOptions) => Promise<FileSystemFileHandle>;

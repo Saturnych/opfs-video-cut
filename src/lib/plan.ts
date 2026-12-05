@@ -14,6 +14,7 @@
 import type { KeepSpan, Timeline } from './edl';
 import { removedDuration, timelineDuration } from './edl';
 import { PlanError } from './errors';
+import { refuseGopFrames } from './frame-budget';
 
 export const TIME_EPS = 1e-4;
 
@@ -205,10 +206,19 @@ function gops(keys: KeyframeIndex): Gop[] {
   return result;
 }
 
+/** Размер кадра для отказа до декодирования краевого GOP. Сам декодер сюда не входит. */
+export interface PreciseFrameBudget {
+  width: number;
+  height: number;
+  bytesPerPixel: number;
+  frameRate: number;
+  deviceMemoryGib: number | null;
+}
+
 export function planPrecise(
   timeline: Timeline,
   keys: KeyframeIndex,
-  options?: { maxReencodeSeconds?: number },
+  options?: { maxReencodeSeconds?: number; frames?: PreciseFrameBudget },
 ): PrecisePlan {
   const maxReencodeSeconds = options?.maxReencodeSeconds ?? 30;
   const warnings: string[] = [];
@@ -248,6 +258,16 @@ export function planPrecise(
     if (piece.kind === 'reencode') {
       reencodeSeconds += length;
       const decodeLength = piece.decodeTo - piece.decodeFrom;
+      if (options?.frames) {
+        const refusal = refuseGopFrames({
+          width: options.frames.width,
+          height: options.frames.height,
+          bytesPerPixel: options.frames.bytesPerPixel,
+          frameCount: options.frames.frameRate * decodeLength,
+          deviceMemoryGib: options.frames.deviceMemoryGib,
+        });
+        if (refusal) throw new PlanError('FRAMES_EXCEED_BUDGET', refusal.message);
+      }
       if (decodeLength > maxReencodeSeconds) {
         throw new PlanError(
           'GOP_TOO_LONG',
@@ -277,6 +297,25 @@ export function planPrecise(
     outputDuration: output,
     warnings,
   };
+}
+
+/**
+ * Текст отказа, если покадровый край этого таймлайна не влезает в бюджет.
+ * План без перекодируемых краёв отказ не даёт: декодировать там нечего.
+ */
+export function preciseFrameRefusal(
+  timeline: Timeline,
+  keys: KeyframeIndex,
+  frames: PreciseFrameBudget,
+): string | null {
+  try {
+    planPrecise(timeline, keys, { frames, maxReencodeSeconds: Number.POSITIVE_INFINITY });
+    return null;
+  } catch (error) {
+    if (error instanceof PlanError && error.code === 'FRAMES_EXCEED_BUDGET') return error.message;
+    if (error instanceof PlanError) return null;
+    throw error;
+  }
 }
 
 export interface EditWindow {
