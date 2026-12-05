@@ -202,6 +202,54 @@ describe('packet copy export', () => {
     expect(duration).toBeLessThan(3.4);
   });
 
+  it('две дырки попадают в hole, а остаток таймлайна экспортируется отдельно', async () => {
+    const source = fileOf(samplePath);
+    const before = statSync(samplePath).size;
+    const timeline = cutRange(cutRange(timelineFromSource(12), 2, 4), 8, 10);
+    const holeTarget = new BufferTarget();
+    const hole = await exportTimeline({
+      file: source,
+      timeline,
+      mode: 'removed',
+      target: holeTarget,
+    });
+    expect(statSync(samplePath).size).toBe(before);
+    expect(hole.packetsReencoded).toBe(0);
+    expect(hole.requestedRemoved).toBeCloseTo(4, 2);
+    expect(hole.outputDuration).toBeCloseTo(4, 2);
+    expect(hole.windows).toEqual([
+      { packetStart: 2, packetEnd: 4, outputStart: 0 },
+      { packetStart: 8, packetEnd: 10, outputStart: 2 },
+    ]);
+    const holeFile = new Blob([holeTarget.buffer!]);
+    const first = await packetFingerprint(holeFile, 0);
+    const second = await packetFingerprint(holeFile, 2);
+    expect(first?.hash).toBe((await packetFingerprint(source, 2))?.hash);
+    expect(second?.hash).toBe((await packetFingerprint(source, 8))?.hash);
+    const holeDuration = probeDuration(holeTarget.buffer!);
+    expect(holeDuration).toBeGreaterThan(3.6);
+    expect(holeDuration).toBeLessThan(4.4);
+
+    const keepTarget = new BufferTarget();
+    const keep = await exportTimeline({
+      file: source,
+      timeline,
+      mode: 'shrink',
+      target: keepTarget,
+    });
+    expect(statSync(samplePath).size).toBe(before);
+    expect(keep.packetsReencoded).toBe(0);
+    expect(keep.outputDuration).toBeCloseTo(8, 2);
+    expect(keep.windows.map((window) => [window.packetStart, window.packetEnd])).toEqual([
+      [0, 2],
+      [4, 8],
+      [10, 12],
+    ]);
+    const keepFile = new Blob([keepTarget.buffer!]);
+    expect((await packetFingerprint(keepFile, 0))?.hash).toBe((await packetFingerprint(source, 0))?.hash);
+    expect((await packetFingerprint(keepFile, 2))?.hash).toBe((await packetFingerprint(source, 4))?.hash);
+  });
+
   it('без вырезки не пишет файл дырки', async () => {
     const source = fileOf(samplePath);
     const before = statSync(samplePath).size;

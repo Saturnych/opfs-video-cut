@@ -5,6 +5,7 @@ import { NOTHING_REMOVED_MESSAGE, TIME_EPS } from '../lib/plan';
 import { exportTimeline, type ExportMode, type ExportProgress, type ExportReport } from '../media/export-timeline';
 import { describePlans, type PlanDescription } from '../media/describe';
 import { inspectMedia, type MediaInfo } from '../media/inspect';
+import { sampleWaveform, type WaveformSample } from '../media/waveform';
 import {
   createBenchFile,
   dropBenchFile,
@@ -53,13 +54,20 @@ interface BenchDropRequest {
   type: 'bench-drop';
 }
 
+interface WaveformRequest {
+  id: number;
+  type: 'waveform';
+  file: File;
+}
+
 type RequestMessage =
   | InspectRequest
   | ExportRequest
   | PlanRequest
   | BenchCreateRequest
   | BenchWriteRequest
-  | BenchDropRequest;
+  | BenchDropRequest
+  | WaveformRequest;
 
 const BENCH_NAME = 'mid-write.bin';
 const EXPORT_NAME = 'cut.mp4';
@@ -147,6 +155,11 @@ async function handle(message: RequestMessage): Promise<void> {
     case 'bench-drop': {
       await dropBenchFile(BENCH_NAME);
       done(message.id, { dropped: true });
+      return;
+    }
+    case 'waveform': {
+      const waveform = await sampleWaveform(message.file);
+      done(message.id, waveform satisfies WaveformSample);
       return;
     }
     default:
