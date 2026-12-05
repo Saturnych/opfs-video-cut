@@ -47,7 +47,11 @@ export interface ExportReport {
   elapsedMs: number;
   bytesRead: number;
   uniqueBytesRead: number;
+  /** How many times the source `read()` ran, including repeats. */
+  readCalls: number;
   bytesWritten: number;
+  /** Muxer `onwrite` calls, before the sink coalesces them into larger chunks. */
+  writeCalls: number;
   outputBytes: number;
   sourceDuration: number;
   outputDuration: number;
@@ -86,8 +90,10 @@ export async function exportTimeline(options: ExportOptions): Promise<ExportRepo
     source: createCountingSource(options.file, counter),
   });
   let bytesWritten = 0;
+  let writeCalls = 0;
   let outputHighWater = 0;
   options.target.onwrite = (start, end) => {
+    writeCalls += 1;
     bytesWritten += Math.max(0, end - start);
     outputHighWater = Math.max(outputHighWater, end);
   };
@@ -289,7 +295,9 @@ export async function exportTimeline(options: ExportOptions): Promise<ExportRepo
       elapsedMs: performance.now() - started,
       bytesRead: counter.rawBytes,
       uniqueBytesRead: counter.uniqueBytes,
+      readCalls: counter.calls,
       bytesWritten,
+      writeCalls,
       outputBytes,
       sourceDuration,
       outputDuration,

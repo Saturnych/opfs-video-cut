@@ -85,6 +85,9 @@ describe('packet copy export', () => {
     expect(report.actualRemoved).toBeCloseTo(2, 2);
     expect(report.packetsCopied).toBeGreaterThan(200);
     expect(report.uniqueBytesRead).toBeLessThan(source.size * 1.15);
+    expect(report.readCalls).toBeGreaterThan(0);
+    expect(report.writeCalls).toBeGreaterThan(0);
+    expect(report.bytesRead).toBeGreaterThanOrEqual(report.uniqueBytesRead);
     expect(target.buffer).toBeTruthy();
     const duration = probeDuration(target.buffer!);
     expect(duration).toBeGreaterThan(9.7);

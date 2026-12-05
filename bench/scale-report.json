@@ -1,0 +1,161 @@
+{
+  "startedAt": "2026-12-05T13:36:31.052Z",
+  "methodology": {
+    "workerHeap": "CDP Runtime.getHeapUsage on the Dedicated Worker target (webSocketDebuggerUrl). performance.memory and performance.measureUserAgentSpecificMemory are not implemented in this worker.",
+    "pageHeap": "The same CDP call on the page target. This is the figure the previous README reported via JSHeapUsedSize.",
+    "steady": "Median of worker usedSize samples from the middle 70% of the export. Peak is the max sample.",
+    "rss": "VmRSS of chrome processes while the export runs. RSS includes the renderer and file-backed pages, so it is an upper bound, not the JS heap.",
+    "quota": "Persistent Chrome profile on the large disk. The earlier ~2.5 GB quota belonged to Playwright’s default temporary profile.",
+    "sink": "Export goes to OPFS through FileSystemSyncAccessHandle in the worker. The output is deleted after each size."
+  },
+  "runs": [
+    {
+      "label": "1gb",
+      "fileBytes": 1272076410,
+      "error": null,
+      "wallMs": 6995,
+      "edlCutMs": 0.10000000055879354,
+      "planMs": 7.400000000372529,
+      "exportMs": 6941.699999999255,
+      "outputBytes": 1222569798,
+      "outputDuration": 246,
+      "measuredDuration": 246,
+      "bytesRead": 1222908087,
+      "uniqueBytesRead": 1222741371,
+      "readCalls": 7389,
+      "bytesWritten": 1222569902,
+      "writeCalls": 7474,
+      "sinkWrites": 293,
+      "sinkBytes": 1222569806,
+      "packetsCopied": 7380,
+      "packetsReencoded": 0,
+      "writer": "sync-access-handle",
+      "worker": {
+        "peak": 7947792,
+        "steadyMedian": 7358032,
+        "samples": 22,
+        "first": 6747980,
+        "last": 7745372
+      },
+      "page": {
+        "peak": 4537576,
+        "steadyMedian": 4521636,
+        "samples": 22,
+        "first": 4432876,
+        "last": 4537576
+      },
+      "rss": {
+        "processMaxPeak": 355295232,
+        "processSumPeak": 1244815360,
+        "processSumSteady": 1220489216
+      },
+      "sampleCount": 22,
+      "readThroughputMBps": 176.144369678916,
+      "writeThroughputMBps": 176.11966838096305
+    },
+    {
+      "label": "5gb",
+      "fileBytes": 5088323466,
+      "error": null,
+      "wallMs": 54701,
+      "edlCutMs": 0,
+      "planMs": 12,
+      "exportMs": 54631,
+      "outputBytes": 5038794342,
+      "outputDuration": 1014,
+      "measuredDuration": 1014,
+      "bytesRead": 5039155143,
+      "uniqueBytesRead": 5038988427,
+      "readCalls": 30428,
+      "bytesWritten": 5038794462,
+      "writeCalls": 30516,
+      "sinkWrites": 1203,
+      "sinkBytes": 5038794358,
+      "packetsCopied": 30420,
+      "packetsReencoded": 0,
+      "writer": "sync-access-handle",
+      "worker": {
+        "peak": 10480992,
+        "steadyMedian": 9095600,
+        "samples": 174,
+        "first": 7800688,
+        "last": 10350680
+      },
+      "page": {
+        "peak": 4482356,
+        "steadyMedian": 3141660,
+        "samples": 174,
+        "first": 4354328,
+        "last": 3201656
+      },
+      "rss": {
+        "processMaxPeak": 400244736,
+        "processSumPeak": 1284653056,
+        "processSumSteady": 1223798784
+      },
+      "sampleCount": 174,
+      "readThroughputMBps": 92.23679645256357,
+      "writeThroughputMBps": 92.23324599586316
+    },
+    {
+      "label": "10gb",
+      "fileBytes": 10176646090,
+      "error": null,
+      "wallMs": 87465,
+      "edlCutMs": 0,
+      "planMs": 12.5,
+      "exportMs": 87407.79999999981,
+      "outputBytes": 10127091110,
+      "outputDuration": 2038,
+      "measuredDuration": 2038,
+      "bytesRead": 10127477767,
+      "uniqueBytesRead": 10127311051,
+      "readCalls": 61148,
+      "bytesWritten": 10127091230,
+      "writeCalls": 61236,
+      "sinkWrites": 2416,
+      "sinkBytes": 10127091126,
+      "packetsCopied": 61140,
+      "packetsReencoded": 0,
+      "writer": "sync-access-handle",
+      "worker": {
+        "peak": 25833592,
+        "steadyMedian": 10705464,
+        "samples": 281,
+        "first": 8399628,
+        "last": 25833592
+      },
+      "page": {
+        "peak": 4019176,
+        "steadyMedian": 3289380,
+        "samples": 281,
+        "first": 4007716,
+        "last": 3146692
+      },
+      "rss": {
+        "processMaxPeak": 447238144,
+        "processSumPeak": 1324351488,
+        "processSumSteady": 1264640000
+      },
+      "sampleCount": 281,
+      "readThroughputMBps": 115.86278399639417,
+      "writeThroughputMBps": 115.86026910641867
+    }
+  ],
+  "apis": {
+    "memory": "undefined",
+    "measure": "undefined"
+  },
+  "storage": {
+    "persisted": false,
+    "quota": 247000313856,
+    "usage": 0
+  },
+  "console": [
+    "debug: [vite] connecting...",
+    "debug: [vite] connected.",
+    "debug: [vite] connecting...",
+    "debug: [vite] connected."
+  ],
+  "finishedAt": "2026-12-05T13:39:03.281Z"
+}

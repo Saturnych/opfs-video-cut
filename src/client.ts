@@ -19,6 +19,9 @@ export interface ExportResult {
   savedToDisk: boolean;
   measuredDuration: number;
   measuredUniqueBytes: number;
+  /** Writes the sink actually issued (OPFS sync handle or createWritable), after chunking. */
+  sinkWrites: number;
+  sinkBytes: number;
 }
 
 /** Мост к Dedicated Worker. Sync access handle живёт только там. */

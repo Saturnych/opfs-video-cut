@@ -75,11 +75,11 @@ bash scripts/make-bench-video.sh /tmp/nle-fixtures
 npm run bench
 ```
 
-`npm run bench` waits for a server on port 5173. The numbers from the last run are in `bench/last-report.json`.
+`npm run bench` waits for a server on port 5173. The numbers from the last run are in `bench/last-report.json`. `npm run bench:scale` repeats the 10 s cut at about 1, 5, and 10 GB and writes `bench/scale-report.json`. It needs those three files (the 5 GB and 10 GB files are 4× and 8× stream copies of the 1 GB file) and a Chrome profile on a large disk; see Measurement.
 
 ## Measurement
 
-Headless Chrome on Linux. The OPFS quota in that profile was about 2.4–2.9 GB.
+Headless Chrome on Linux. Two profiles showed two quotas. Playwright’s throwaway profile reported about 2.4–2.9 GB, which is why the first cut stopped near 1.27 GB. A persistent profile on the 254 GB disk reported `navigator.storage.estimate().quota` of 247,000,313,856 bytes. `navigator.storage.persist()` returned false; the large quota was the temporary pool of that disk, not persistent storage. The 10 GB export below used that profile and OPFS. «Сохранить как…» was not needed.
 
 A random 5120 bytes in the middle of a file. Sync is `FileSystemSyncAccessHandle.write` at an offset, five runs after warmup, median. Writable is `createWritable({ keepExistingData: true })`, one write and `close`. Both runs then read the bytes back: the payload is in place, the first and last byte of the file are untouched, and the size is the same.
 
@@ -90,20 +90,27 @@ A random 5120 bytes in the middle of a file. Sync is `FileSystemSyncAccessHandle
 
 Sync did not grow with the file. Writable grew about 35 times while the file grew 32 times: in this Chromium `keepExistingData` copies the file. The specification does not require a copy. Creating that gigabyte file by sync writes took 3.2 s.
 
-Clip of 1,272,076,410 bytes (shown as 1.18 GiB), 256 s, H.264, GOP of 1 s, no B-frames and no audio. Cut 10 s from the middle:
+The same clip, and two longer ones made by stream-copying it 4× and 8×. H.264, GOP of 1 s, no B-frames, no audio. Each run cuts 10 s from the middle onto a new OPFS file through `FileSystemSyncAccessHandle` in the Dedicated Worker, then deletes that file.
 
-| | |
-| --- | --- |
-| EDL, no media read | 0.1 ms |
-| Keyframe index | 10.9 ms, 38 KB read |
-| Packet-copy export | 10.9 s |
-| Unique bytes read | 1.223 GB |
-| Written | 1.223 GB |
-| Output duration | 246 s, edge error 0 |
-| Packets | 7380 copied, 0 re-encoded |
-| Where | OPFS, `FileSystemSyncAccessHandle` |
+| Source | Export | Read / written | Packets |
+| --- | --- | --- | --- |
+| 1,272,076,410 bytes, 256 s | 6.94 s, 176 MB/s | 1.223 GB / 1.223 GB | 7380 copied, 0 re-encoded, out 246 s |
+| 5,088,323,466 bytes, 1024 s | 54.6 s, 92 MB/s | 5.039 GB / 5.039 GB | 30420 copied, 0 re-encoded, out 1014 s |
+| 10,176,646,090 bytes, 2048 s | 87.4 s, 116 MB/s | 10.127 GB / 10.127 GB | 61140 copied, 0 re-encoded, out 2038 s |
 
-7380 packets are 7680 frames minus exactly 300 frames of ten seconds. The tab heap, CDP `JSHeapUsedSize`, stayed around 3.5 MB: the file was not loaded into it. The metric does not include the worker's own heap, but a 1.2 GB export finished without an OOM. The read cache is capped at 1 MB and the write chunk is 4 MB.
+MB/s is decimal (`bytes / 1e6 / seconds`) for the unique bytes read. Each output is exactly 10 s shorter than the source. The EDL change was 0.1 ms, 0 ms, and 0 ms. The keyframe plan was 7–13 ms.
+
+Memory during the export, sampled every 300 ms. The worker figure is CDP `Runtime.getHeapUsage.usedSize` on the Dedicated Worker target. `performance.memory` and `performance.measureUserAgentSpecificMemory` are not functions in this worker, so they could not be used. Steady is the median of the middle 70% of samples; peak is the maximum. The page column is the same CDP call on the tab. RSS is `VmRSS` summed across Chrome processes and is an upper bound: it includes the browser and file-backed pages, not just the JS heap.
+
+| Source | Worker steady | Worker peak | Page peak | Chrome RSS, sum peak |
+| --- | --- | --- | --- | --- |
+| 1.27 GB | 7.0 MiB | 7.6 MiB | 4.3 MiB | 1.16 GiB |
+| 5.09 GB | 8.7 MiB | 10.0 MiB | 4.3 MiB | 1.20 GiB |
+| 10.18 GB | 10.2 MiB | 24.6 MiB | 3.8 MiB | 1.23 GiB |
+
+The copy plateau stays near 10 MiB while the file grows eight times. The 24.6 MiB peak on the 10 GB run is the last sample, at finalize, with the sample table for 61,140 packets still live. It is not proportional to the file. The tab heap stays around 4 MiB. Process RSS stays around 1.2 GiB and does not follow the file size either.
+
+I/O for the 10.18 GB export, counted in the worker: 61,148 source `read()` calls, 10,127,311,051 unique bytes (raw reads were 10,127,477,767, so almost nothing was read twice). The muxer reported 61,236 writes. The sync handle saw 2,416 writes after 4 MB chunking, 10,127,091,126 bytes. Read calls track the packet count, about one range per frame, not a second copy of the file. The read cache is still capped at 1 MB.
 
 An accurate cut of a 12-second clip from 5.5 s to 7.5 s: `ffprobe` reports 10.000 s, the frame hash at the first second matches the source, and no packets were re-encoded. The hidden lead-in is 15 frames (half a second of GOP).
 
@@ -126,11 +133,11 @@ IndexedDB stores values, not a file. Writing the middle of 10 GB means reading a
 ## Limits
 
 - A random write into the user's file on disk is not available from the browser. The sync handle is OPFS only, and only while it is open in one worker (exclusive lock).
-- Cutting 10 s out of 10 GB still reads and writes almost all of the file that remains. That is seconds or a couple of minutes of disk, not tens of minutes of an encoder. The heap does not hold a copy of the file.
+- Cutting 10 s out of 10 GB still reads and writes almost all of the file that remains. On this disk that was 87 s at about 116 MB/s, not tens of minutes of an encoder. The worker JS heap stayed under 25 MiB.
 - The copy path is not frame-accurate. A long GOP (one keyframe for the whole clip) cannot be cut in the middle: the kept piece does not contain a whole GOP, and the export says so instead of silently damaging the picture. The same rule applies to `hole.mp4`: a hole with no whole GOP is skipped, and a cut off a keyframe grows by at most one GOP on each edge.
 - The accurate path depends on the edit list. A player that ignores it shows the lead-in. Mediabunny, reading the result, sees only the first entry of the list.
 - A codec that cannot be placed in MP4 is rejected. The prototype takes the primary video track and the primary audio track. Extra tracks (subtitles, a second camera) are dropped with a warning. An unrecognized audio codec, or one the muxer refuses, is skipped with a warning rather than re-encoded.
-- OPFS quota. In this headless profile it was about 2.5 GB, so ten gigabytes will not fit. «Сохранить как…» writes to the user's disk and does not spend the origin quota. Desktop Chrome usually offers a fraction of the disk, but that is not a guarantee.
+- OPFS quota follows the disk Chrome sees for the profile. A throwaway Playwright profile here reported about 2.5 GB. A profile on the 254 GB disk reported about 230 GiB, and a 10.18 GB export fit. «Сохранить как…» still writes to the user's disk and does not spend the origin quota. Another machine can be tighter.
 - `createWritable({ keepExistingData: true })` copies the file in this Chrome. The flag is not used for a new export. It is there only in the measurement, to show the contrast.
 - An output with `moov` at the end plays locally. Serving that MP4 as a stream waits for the index.
 - Scrub is exact only on release. During the drag the picture follows `fastSeek` or the previous keyframe.
