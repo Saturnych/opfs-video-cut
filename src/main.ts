@@ -7,6 +7,7 @@ import {
   mapSourceToTimeline,
   mapTimelineToSource,
   nextKeepAfter,
+  removedDuration,
   timelineDuration,
   timelineFromSource,
   type Timeline,
@@ -16,7 +17,7 @@ import {
   GOP_FRAME_BYTES_PER_PIXEL,
   deviceMemoryGibFrom,
 } from './lib/frame-budget';
-import { normalizeKeyframes, preciseFrameRefusal } from './lib/plan';
+import { NOTHING_REMOVED_MESSAGE, TIME_EPS, normalizeKeyframes, preciseFrameRefusal } from './lib/plan';
 import type { PlanDescription } from './media/describe';
 import type { MediaInfo } from './media/inspect';
 import { decidePlayback } from './lib/preview';
@@ -47,6 +48,9 @@ const state: {
   busy: string | null;
   error: string | null;
   exportResult: ExportResult | null;
+  holeResult: ExportResult | null;
+  statusFocus: 'timeline' | 'hole' | null;
+  removedWarning: string | null;
   bench: string;
   frameRefusal: string | null;
 } = {
@@ -60,6 +64,9 @@ const state: {
   busy: null,
   error: null,
   exportResult: null,
+  holeResult: null,
+  statusFocus: null,
+  removedWarning: null,
   bench: '',
   frameRefusal: null,
 };
@@ -123,12 +130,15 @@ app.innerHTML = `
       Быстрый путь копирует сжатые пакеты от ближайшего keyframe и не обещает рез до кадра.
       Точный путь тоже копирует пакеты, но с предыдущего keyframe, и прячет лишние кадры
       edit list'ом MP4. WebCodecs-вклейка GOP сюда не входит: энкодер браузера пишет другой SPS.
+      «Скачать hole.mp4» собирает только вырезанный кусок тем же copy-path и не заменяет экспорт
+      того, что осталось. Разрез мимо keyframe удлиняет этот кусок максимум на один GOP с каждого края.
     </p>
     <div class="export-row">
       <label class="check"><input data-precise type="checkbox" /> Точный рез (edit list, без перекодирования)</label>
       <button type="button" data-export-opfs disabled>Экспорт в OPFS</button>
       <button type="button" class="quiet" data-export-save disabled>Сохранить как…</button>
       <button type="button" class="quiet" data-download disabled>Скачать cut.mp4</button>
+      <button type="button" class="quiet" data-download-hole disabled>Скачать hole.mp4</button>
     </div>
     <p class="note" data-export-status></p>
     <pre data-report hidden></pre>
@@ -188,7 +198,7 @@ $('[data-reset]').addEventListener('click', () => {
   const started = performance.now();
   state.timeline = timelineFromSource(state.info.duration);
   state.cutMs = performance.now() - started;
-  state.exportResult = null;
+  clearExports();
   render();
   void refreshPlan();
 });
@@ -200,6 +210,7 @@ $('[data-cut-range]').addEventListener('click', () => {
 $('[data-export-opfs]').addEventListener('click', () => { void runExport(undefined); });
 $('[data-export-save]').addEventListener('click', () => { void saveAs(); });
 $('[data-download]').addEventListener('click', () => { void downloadCut(); });
+$('[data-download-hole]').addEventListener('click', () => { void downloadHole(); });
 $('[data-bench-run]').addEventListener('click', () => { void runBench(readBenchBytes()); });
 $('[data-bench-1gb]').addEventListener('click', () => {
   $<HTMLInputElement>('[data-bench-size]').value = '1024';
@@ -232,7 +243,7 @@ function applyCut(change: (timeline: Timeline | null) => Timeline | null): void 
   const next = change(state.timeline);
   state.cutMs = performance.now() - started;
   state.timeline = next;
-  state.exportResult = null;
+  clearExports();
   settlePlayhead();
   render();
   void refreshPlan();
@@ -292,7 +303,7 @@ async function loadFile(file: File): Promise<void> {
   state.error = null;
   state.file = file;
   state.plan = null;
-  state.exportResult = null;
+  clearExports();
   state.cutMs = null;
   if (state.url) URL.revokeObjectURL(state.url);
   state.url = URL.createObjectURL(file);
@@ -360,6 +371,7 @@ async function runExport(handle: FileSystemFileHandle | undefined): Promise<void
       state.busy = `${progress.phase}: пакетов ${progress.packets}, прочитано ${formatBytes(progress.bytesRead)}, записано ${formatBytes(progress.bytesWritten)}`;
       $('[data-export-status]').textContent = state.busy;
     });
+    state.statusFocus = 'timeline';
     state.busy = null;
     render();
   } catch (error) {
@@ -370,15 +382,66 @@ async function runExport(handle: FileSystemFileHandle | undefined): Promise<void
 }
 
 async function downloadCut(): Promise<void> {
+  await downloadStored('cut.mp4');
+}
+
+async function downloadHole(): Promise<void> {
+  if (!state.file || !state.timeline) return;
+  if (!(removedDuration(state.timeline) > TIME_EPS)) {
+    state.removedWarning = NOTHING_REMOVED_MESSAGE;
+    state.error = null;
+    render();
+    return;
+  }
+  state.removedWarning = null;
+  state.busy = 'Экспорт выреза…';
+  state.error = null;
+  render();
+  try {
+    const result = await backend.exportFile(state.file, state.timeline, 'removed', undefined, (progress) => {
+      state.busy = `вырез ${progress.phase}: пакетов ${progress.packets}, прочитано ${formatBytes(progress.bytesRead)}, записано ${formatBytes(progress.bytesWritten)}`;
+      $('[data-export-status]').textContent = state.busy;
+    });
+    state.holeResult = result;
+    state.statusFocus = 'hole';
+    state.busy = null;
+    render();
+    await downloadStored(result.outputName);
+  } catch (error) {
+    state.busy = null;
+    if (errorCode(error) === 'NOTHING_REMOVED') {
+      state.removedWarning = error instanceof Error ? error.message : NOTHING_REMOVED_MESSAGE;
+      state.error = null;
+      render();
+      return;
+    }
+    showError(error);
+    render();
+  }
+}
+
+function clearExports(): void {
+  state.exportResult = null;
+  state.holeResult = null;
+  state.statusFocus = null;
+  state.removedWarning = null;
+}
+
+async function downloadStored(name: string): Promise<void> {
   const root = await navigator.storage.getDirectory();
-  const handle = await root.getFileHandle('cut.mp4');
+  const handle = await root.getFileHandle(name);
   const file = await handle.getFile();
   const url = URL.createObjectURL(file);
   const link = document.createElement('a');
   link.href = url;
-  link.download = 'cut.mp4';
+  link.download = name;
   link.click();
   window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+function errorCode(error: unknown): string {
+  if (typeof error === 'object' && error && 'code' in error) return String((error as { code?: unknown }).code ?? '');
+  return '';
 }
 
 function readBenchBytes(): number {
@@ -533,7 +596,7 @@ function frameRefusalForCurrent(): string | null {
 function render(): void {
   app.dataset.state = state.file ? 'ready' : 'empty';
   const hasFile = Boolean(state.file && state.timeline);
-  for (const selector of ['[data-play]', '[data-cut-middle]', '[data-reset]', '[data-cut-range]', '[data-export-opfs]', '[data-export-save]']) {
+  for (const selector of ['[data-play]', '[data-cut-middle]', '[data-reset]', '[data-cut-range]', '[data-export-opfs]', '[data-export-save]', '[data-download-hole]']) {
     $(selector).toggleAttribute('disabled', !hasFile || state.busy != null);
   }
   $('[data-play]').textContent = video.paused ? 'Пуск' : 'Пауза';
@@ -544,17 +607,16 @@ function render(): void {
   renderBars();
   renderTimes();
   const status = $('[data-export-status]');
-  status.textContent = state.busy ?? (state.exportResult
-    ? `Готово за ${formatMs(state.exportResult.report.elapsedMs)}, ${state.exportResult.writer}, ${formatBytes(state.exportResult.outputBytes)}`
-    : '');
+  status.textContent = state.busy ?? exportStatus();
   const report = $<HTMLPreElement>('[data-report]');
-  report.hidden = !state.exportResult && !state.plan;
+  report.hidden = !state.exportResult && !state.holeResult && !state.plan;
   report.textContent = JSON.stringify({
     cutMs: state.cutMs,
     planMs: state.planMs,
     plan: reportPlan(state.plan),
     frameRefusal: state.frameRefusal,
     export: state.exportResult,
+    hole: state.holeResult,
   }, null, 2);
   const bench = $<HTMLPreElement>('[data-bench]');
   bench.hidden = state.bench.length === 0;
@@ -585,10 +647,13 @@ function renderMeta(): void {
   const texts = [
     ...(info?.warnings ?? []),
     ...(state.plan?.shrink?.warnings ?? []),
+    ...(state.plan?.removed?.warnings ?? []),
     ...(preciseOn ? state.plan?.precise?.warnings ?? [] : []),
   ];
   if (state.plan?.shrinkError) texts.push(state.plan.shrinkError);
+  if (state.plan?.removedError) texts.push(state.plan.removedError);
   if (state.plan?.preciseError) texts.push(state.plan.preciseError);
+  if (state.removedWarning) texts.push(state.removedWarning);
   if (state.frameRefusal) texts.push(state.frameRefusal);
   warnings.innerHTML = texts.map(() => '<li></li>').join('');
   warnings.querySelectorAll('li').forEach((item, index) => { item.textContent = texts[index]; });
@@ -660,11 +725,23 @@ function reportPlan(plan: PlanDescription | null): Omit<PlanDescription, 'keyfra
     shrinkError: plan.shrinkError,
     precise: plan.precise,
     preciseError: plan.preciseError,
+    removed: plan.removed,
+    removedError: plan.removedError,
     keyframeCount: plan.keyframeCount,
     indexMs: plan.indexMs,
     bytesRead: plan.bytesRead,
     uniqueBytesRead: plan.uniqueBytesRead,
   };
+}
+
+function exportStatus(): string {
+  if (state.statusFocus === 'hole' && state.holeResult) {
+    return `Вырез готов за ${formatMs(state.holeResult.report.elapsedMs)}, ${state.holeResult.writer}, ${formatBytes(state.holeResult.outputBytes)}`;
+  }
+  if (state.exportResult) {
+    return `Готово за ${formatMs(state.exportResult.report.elapsedMs)}, ${state.exportResult.writer}, ${formatBytes(state.exportResult.outputBytes)}`;
+  }
+  return '';
 }
 
 function showError(error: unknown): void {

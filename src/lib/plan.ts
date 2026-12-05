@@ -9,14 +9,24 @@
  * precise — packet copy с lead-in от предыдущего keyframe. Лишние кадры
  * остаются в файле и скрываются edit list. Это не перекодирование:
  * WebCodecs-энкодер браузера пишет другой SPS и в исходный поток не вклеивается.
+ *
+ * removed — packet copy только дырки, тем же правилом GOP, что и shrink.
+ * Окно начинается с keyframe, который накрывает начало дырки, и кончается
+ * на границе keyframe после её конца. Если ничего не вырезано, плана нет:
+ * пустой файл и копия исходника не отдаются.
  */
 
-import type { KeepSpan, Timeline } from './edl';
-import { removedDuration, timelineDuration } from './edl';
+import { holes, removedDuration, timelineDuration, type KeepSpan, type Timeline } from './edl';
 import { PlanError } from './errors';
 import { refuseGopFrames } from './frame-budget';
 
 export const TIME_EPS = 1e-4;
+
+/** Показывается, если скачивать дырку не из чего. Пустой файл и исходник целиком не отдаются. */
+export const NOTHING_REMOVED_MESSAGE = 'Ничего не вырезано. Дырку скачивать не из чего.';
+
+/** Тот же предел, что у shrink: copy-path не покадровый. */
+export const COPY_BFRAME_WARNING = 'В файле есть B-кадры. Copy-path режет только по keyframe и не является покадровым.';
 
 export interface KeyframeIndex {
   /** Отсортированные PTS ключевых кадров, строго меньше `end`. */
@@ -132,6 +142,21 @@ export function sparseIndexForShrink(full: KeyframeIndex, keeps: readonly KeepSp
   return normalizeKeyframes(needed, full.end);
 }
 
+/** Индекс границ дырки. Промежуточные keyframe на окна removed не влияют. */
+export function sparseIndexForRemoved(full: KeyframeIndex, timeline: Timeline): KeyframeIndex {
+  const needed: number[] = [];
+  const push = (time: number | null) => {
+    if (time == null) return;
+    if (needed.every((existing) => Math.abs(existing - time) > TIME_EPS)) needed.push(time);
+  };
+  push(full.times[0] ?? null);
+  for (const hole of holes(timeline)) {
+    push(lastKeyAtOrBefore(full.times, hole.sourceIn));
+    if (hole.sourceOut < full.end - TIME_EPS) push(firstKeyAtOrAfter(full.times, hole.sourceOut));
+  }
+  return normalizeKeyframes(needed, full.end);
+}
+
 export function planShrink(timeline: Timeline, keys: KeyframeIndex): ShrinkPlan {
   const warnings: string[] = [];
   const windows: CopyWindow[] = [];
@@ -189,6 +214,104 @@ function edgeError(timeline: Timeline, windows: readonly CopyWindow[]): number {
     maxError = Math.max(maxError, Math.max(0, presentedStart - keep.sourceIn), Math.max(0, keep.sourceOut - presentedEnd));
   }
   return maxError;
+}
+
+export interface RemovedPlan {
+  policy: 'removed';
+  windows: CopyWindow[];
+  requestedRemoved: number;
+  /** Насколько copy-path длиннее запрошенной дырки из-за привязки к keyframe. */
+  snapExtra: number;
+  outputDuration: number;
+  warnings: string[];
+}
+
+/**
+ * План packet-copy только вырезанного куска.
+ * Дырка расширяется до границ GOP так же, как shrink укорачивает сохраняемые куски:
+ * начало — keyframe, который накрывает sourceIn, конец — следующий keyframe после sourceOut.
+ * Без вырезки это не пустой файл и не копия исходника.
+ */
+export function planRemoved(
+  timeline: Timeline,
+  keys: KeyframeIndex,
+  options?: { hasBFrames?: boolean },
+): RemovedPlan {
+  const warnings: string[] = [];
+  const requestedRemoved = Math.max(0, removedDuration(timeline));
+  if (!(requestedRemoved > TIME_EPS)) {
+    throw new PlanError('NOTHING_REMOVED', NOTHING_REMOVED_MESSAGE);
+  }
+  if (options?.hasBFrames) warnings.push(COPY_BFRAME_WARNING);
+
+  const ranges: { start: number; end: number }[] = [];
+  for (const hole of holes(timeline)) {
+    const snapped = snapHole(hole, keys);
+    if (snapped == null) {
+      warnings.push(
+        `Дырка ${hole.sourceIn.toFixed(3)}–${hole.sourceOut.toFixed(3)} с не содержит целого GOP и будет пропущена на copy-path.`,
+      );
+      continue;
+    }
+    if (snapped.start < hole.sourceIn - TIME_EPS || snapped.end > hole.sourceOut + TIME_EPS) {
+      warnings.push(
+        `Разрез ${hole.sourceIn.toFixed(3)}–${hole.sourceOut.toFixed(3)} с не на keyframe. Copy-path берёт ${snapped.start.toFixed(3)}–${snapped.end.toFixed(3)} с, до одного GOP с каждого края.`,
+      );
+    }
+    ranges.push(snapped);
+  }
+
+  const merged = mergeRanges(ranges);
+  if (merged.length === 0) {
+    throw new PlanError(
+      'NOTHING_TO_COPY',
+      warnings.find((warning) => warning.includes('GOP'))
+        ?? 'Copy-path не нашёл ни одного целого GOP внутри вырезанного фрагмента.',
+    );
+  }
+
+  let output = 0;
+  const windows: CopyWindow[] = [];
+  for (const range of merged) {
+    windows.push({ packetStart: range.start, packetEnd: range.end, outputStart: output });
+    output += range.end - range.start;
+  }
+  return {
+    policy: 'removed',
+    windows,
+    requestedRemoved,
+    snapExtra: Math.max(0, output - requestedRemoved),
+    outputDuration: output,
+    warnings,
+  };
+}
+
+function snapHole(hole: KeepSpan, keys: KeyframeIndex): { start: number; end: number } | null {
+  let start = lastKeyAtOrBefore(keys.times, hole.sourceIn);
+  if (start == null) {
+    const first = keys.times[0];
+    if (first == null || !(first < hole.sourceOut - TIME_EPS)) return null;
+    start = first;
+  }
+  const end = hole.sourceOut >= keys.end - TIME_EPS
+    ? keys.end
+    : (firstKeyAtOrAfter(keys.times, hole.sourceOut) ?? keys.end);
+  if (!(end > start + TIME_EPS)) return null;
+  return { start, end };
+}
+
+function mergeRanges(ranges: readonly { start: number; end: number }[]): { start: number; end: number }[] {
+  const sorted = ranges.slice().sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: { start: number; end: number }[] = [];
+  for (const range of sorted) {
+    const previous = merged[merged.length - 1];
+    if (previous && range.start <= previous.end + TIME_EPS) {
+      previous.end = Math.max(previous.end, range.end);
+      continue;
+    }
+    merged.push({ start: range.start, end: range.end });
+  }
+  return merged;
 }
 
 interface Gop {

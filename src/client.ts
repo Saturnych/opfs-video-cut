@@ -1,6 +1,6 @@
 import type { Timeline } from './lib/edl';
 import type { PlanDescription } from './media/describe';
-import type { ExportReport } from './media/export-timeline';
+import type { ExportMode, ExportReport } from './media/export-timeline';
 import type { MediaInfo } from './media/inspect';
 import type { MidWriteResult } from './opfs/mid-write';
 
@@ -68,7 +68,7 @@ export class EditorBackend {
   exportFile(
     file: File,
     timeline: Timeline,
-    mode: 'shrink' | 'precise',
+    mode: ExportMode,
     handle: FileSystemFileHandle | undefined,
     onProgress: (progress: { phase: string; packets: number; bytesRead: number; bytesWritten: number }) => void,
   ): Promise<ExportResult> {
