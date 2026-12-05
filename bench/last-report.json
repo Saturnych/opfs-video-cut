@@ -1,0 +1,58 @@
+{
+  "environment": "headless Chrome, Linux, --unlimited-storage",
+  "storageQuotaBytes": 2933654970,
+  "io": [
+    {
+      "fileBytes": 33554432,
+      "createMs": 92.9,
+      "syncMedianMs": 0.2,
+      "syncVerified": true,
+      "headAndTailPreserved": true,
+      "writableKeepMs": 82.5,
+      "writableVerified": true,
+      "sizeUnchanged": true,
+      "writableToSync": 412
+    },
+    {
+      "fileBytes": 1073741824,
+      "createMs": 3197,
+      "syncMedianMs": 0.1,
+      "syncSamplesMs": [0.2, 0.1, 0.1, 0.2, 0.1],
+      "syncVerified": true,
+      "headAndTailPreserved": true,
+      "writableKeepMs": 2895,
+      "writableVerified": true,
+      "sizeUnchanged": true,
+      "writableToSync": 28951
+    }
+  ],
+  "largeCut": {
+    "fileBytes": 1272076410,
+    "durationSec": 256,
+    "codec": "avc",
+    "gopSec": 1,
+    "bFrames": false,
+    "indexUniqueBytes": 38066,
+    "edlCutMs": 0.1,
+    "keyframePlanMs": 10.9,
+    "exportMs": 10929.5,
+    "uniqueBytesRead": 1222741371,
+    "bytesWritten": 1222569902,
+    "outputBytes": 1222569798,
+    "outputDurationSec": 246,
+    "packetsCopied": 7380,
+    "packetsReencoded": 0,
+    "actualRemovedSec": 10,
+    "edgeErrorSec": 0,
+    "writer": "sync-access-handle",
+    "pageJsHeapPeakBytes": 3635816
+  },
+  "precise12s": {
+    "cut": [5.5, 7.5],
+    "ffprobeDurationSec": 10,
+    "packetsCopied": 315,
+    "packetsReencoded": 0,
+    "exportMs": 64.5,
+    "mediabunnyReportedDurationSec": 10.5
+  }
+}
