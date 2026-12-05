@@ -1,5 +1,5 @@
 import { EncodedPacketSink } from 'mediabunny';
-import type { Timeline } from '../lib/edl';
+import { holes, type Timeline } from '../lib/edl';
 import { TIME_EPS, normalizeKeyframes, type KeyframeIndex } from '../lib/plan';
 
 const META = { metadataOnly: true } as const;
@@ -38,6 +38,26 @@ export async function probeShrinkIndex(
   for (const keep of timeline.keeps) {
     push(await firstKeyAtOrAfterTime(sink, keep.sourceIn));
     push(await lastKeyAtOrBeforeTime(sink, keep.sourceOut));
+  }
+  return normalizeKeyframes(times, end);
+}
+
+/** Достаточно для выреза: keyframe на границах дырки, не весь индекс. */
+export async function probeRemovedIndex(
+  sink: EncodedPacketSink,
+  timeline: Timeline,
+  end: number,
+): Promise<KeyframeIndex> {
+  const times: number[] = [];
+  const push = (time: number | null) => {
+    if (time == null || !Number.isFinite(time)) return;
+    if (times.every((existing) => Math.abs(existing - time) > TIME_EPS)) times.push(time);
+  };
+  const first = await sink.getFirstKeyPacket(META);
+  push(first ? first.timestamp : null);
+  for (const hole of holes(timeline)) {
+    push(await lastKeyAtOrBeforeTime(sink, hole.sourceIn));
+    if (hole.sourceOut < end - TIME_EPS) push(await firstKeyAtOrAfterTime(sink, hole.sourceOut));
   }
   return normalizeKeyframes(times, end);
 }

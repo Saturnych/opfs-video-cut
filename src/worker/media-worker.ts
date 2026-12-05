@@ -1,6 +1,8 @@
 import { StreamTarget, type StreamTargetChunk } from 'mediabunny';
-import type { Timeline } from '../lib/edl';
-import { exportTimeline, type ExportProgress, type ExportReport } from '../media/export-timeline';
+import { removedDuration, type Timeline } from '../lib/edl';
+import { PlanError } from '../lib/errors';
+import { NOTHING_REMOVED_MESSAGE, TIME_EPS } from '../lib/plan';
+import { exportTimeline, type ExportMode, type ExportProgress, type ExportReport } from '../media/export-timeline';
 import { describePlans, type PlanDescription } from '../media/describe';
 import { inspectMedia, type MediaInfo } from '../media/inspect';
 import {
@@ -22,7 +24,7 @@ interface ExportRequest {
   type: 'export';
   file: File;
   timeline: Timeline;
-  mode: 'shrink' | 'precise';
+  mode: ExportMode;
   handle?: FileSystemFileHandle;
 }
 
@@ -61,6 +63,7 @@ type RequestMessage =
 
 const BENCH_NAME = 'mid-write.bin';
 const EXPORT_NAME = 'cut.mp4';
+const HOLE_NAME = 'hole.mp4';
 
 self.onmessage = (event: MessageEvent<RequestMessage>) => {
   const message = event.data;
@@ -88,7 +91,11 @@ async function handle(message: RequestMessage): Promise<void> {
       return;
     }
     case 'export': {
-      const opened = await openExportTarget(message.handle);
+      if (message.mode === 'removed' && !(removedDuration(message.timeline) > TIME_EPS)) {
+        throw new PlanError('NOTHING_REMOVED', NOTHING_REMOVED_MESSAGE);
+      }
+      const outputName = message.mode === 'removed' ? HOLE_NAME : EXPORT_NAME;
+      const opened = await openExportTarget(message.handle, outputName);
       try {
         const report = await exportTimeline({
           file: message.file,
@@ -102,13 +109,13 @@ async function handle(message: RequestMessage): Promise<void> {
         });
         opened.released = true;
         const stored = await navigator.storage.getDirectory();
-        const outputHandle = message.handle ?? await stored.getFileHandle(EXPORT_NAME);
+        const outputHandle = message.handle ?? await stored.getFileHandle(outputName);
         const outputFile = await outputHandle.getFile();
         const checked = await inspectMedia(outputFile);
         done(message.id, {
           report: report satisfies ExportReport,
           writer: opened.writer,
-          outputName: message.handle ? (outputFile.name || 'cut.mp4') : EXPORT_NAME,
+          outputName: message.handle ? (outputFile.name || outputName) : outputName,
           outputBytes: outputFile.size,
           savedToDisk: Boolean(message.handle),
           measuredDuration: checked.duration,
@@ -165,14 +172,14 @@ async function rewriteTail(handle: FileSystemFileHandle, position: number, bytes
   }
 }
 
-async function openExportTarget(handle?: FileSystemFileHandle): Promise<{
+async function openExportTarget(handle: FileSystemFileHandle | undefined, fileName: string): Promise<{
   target: StreamTarget;
   writer: 'sync-access-handle' | 'create-writable';
   handle: FileSystemFileHandle;
   close: () => void;
   released: boolean;
 }> {
-  const fileHandle = handle ?? await (await navigator.storage.getDirectory()).getFileHandle(EXPORT_NAME, { create: true });
+  const fileHandle = handle ?? await (await navigator.storage.getDirectory()).getFileHandle(fileName, { create: true });
   if (!handle) {
     const sync = await openSyncTarget(fileHandle);
     return { ...sync, handle: fileHandle, released: false };

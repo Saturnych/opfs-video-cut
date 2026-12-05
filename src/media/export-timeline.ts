@@ -18,16 +18,19 @@ import { ExportError } from '../lib/errors';
 import type { Timeline } from '../lib/edl';
 import { HeapSampler } from '../lib/heap';
 import {
+  COPY_BFRAME_WARNING,
   planEditList,
+  planRemoved,
   planShrink,
   TIME_EPS,
   type CopyWindow,
   type EditListPlan,
+  type RemovedPlan,
   type ShrinkPlan,
 } from '../lib/plan';
 import { RangeCounter } from '../lib/ranges';
 import { patchMoovEditList, replaceFileTail } from './edit-list';
-import { detectBFrames, listKeyframeTimes, probeShrinkIndex } from './keyframes';
+import { detectBFrames, listKeyframeTimes, probeRemovedIndex, probeShrinkIndex } from './keyframes';
 import { createCountingSource } from './source';
 
 export interface ExportProgress {
@@ -37,8 +40,10 @@ export interface ExportProgress {
   bytesWritten: number;
 }
 
+export type ExportMode = 'shrink' | 'precise' | 'removed';
+
 export interface ExportReport {
-  mode: 'shrink' | 'precise';
+  mode: ExportMode;
   elapsedMs: number;
   bytesRead: number;
   uniqueBytesRead: number;
@@ -63,7 +68,7 @@ export interface ExportReport {
 export interface ExportOptions {
   file: Blob;
   timeline: Timeline;
-  mode: 'shrink' | 'precise';
+  mode: ExportMode;
   target: Target;
   signal?: AbortSignal;
   onProgress?: (progress: ExportProgress) => void;
@@ -103,15 +108,20 @@ export async function exportTimeline(options: ExportOptions): Promise<ExportRepo
     const warnings: string[] = [];
     const hasBFrames = await detectBFrames(sink, sourceDuration / 2);
     if (hasBFrames && options.mode === 'shrink') {
-      warnings.push('В файле есть B-кадры. Copy-path режет только по keyframe и не является покадровым.');
+      warnings.push(COPY_BFRAME_WARNING);
     }
 
     let shrinkPlan: ShrinkPlan | null = null;
+    let removedPlan: RemovedPlan | null = null;
     let editPlan: EditListPlan | null = null;
     if (options.mode === 'shrink') {
       const index = await probeShrinkIndex(sink, options.timeline, sourceDuration);
       shrinkPlan = planShrink(options.timeline, index);
       warnings.push(...shrinkPlan.warnings);
+    } else if (options.mode === 'removed') {
+      const index = await probeRemovedIndex(sink, options.timeline, sourceDuration);
+      removedPlan = planRemoved(options.timeline, index, { hasBFrames });
+      warnings.push(...removedPlan.warnings);
     } else {
       const index = await listKeyframeTimes(sink, sourceDuration);
       editPlan = planEditList(options.timeline, index, hasBFrames);
@@ -167,8 +177,9 @@ export async function exportTimeline(options: ExportOptions): Promise<ExportRepo
       headPacketHash = fnv1a(packet.data);
     };
 
-    if (options.mode === 'shrink' && shrinkPlan) {
-      for (const window of shrinkPlan.windows) {
+    const copyPlan = shrinkPlan ?? removedPlan;
+    if (copyPlan) {
+      for (const window of copyPlan.windows) {
         throwIfAborted(options.signal);
         packetsCopied += await copyVideoWindow({
           sink,
@@ -187,7 +198,7 @@ export async function exportTimeline(options: ExportOptions): Promise<ExportRepo
         heap.sample();
       }
       if (audioSink && audioSource && audioConfig) {
-        for (const window of shrinkPlan.windows) {
+        for (const window of copyPlan.windows) {
           throwIfAborted(options.signal);
           await copyAudioWindow({
             sink: audioSink,
@@ -255,13 +266,18 @@ export async function exportTimeline(options: ExportOptions): Promise<ExportRepo
     await applyEditList(options, moovCapture, editSpans);
 
     const presentationDuration = editSpans.reduce((sum, span) => sum + span.duration, 0);
-    const outputDuration = options.mode === 'shrink'
-      ? shrinkPlan!.outputDuration
+    const copyDuration = (shrinkPlan ?? removedPlan)?.outputDuration;
+    const outputDuration = copyDuration != null
+      ? copyDuration
       : presentationDuration || editPlan?.presentationDuration || 0;
-    const requestedRemoved = Math.max(0, sourceDuration - timelineKept(options.timeline));
-    const actualRemoved = options.mode === 'shrink'
-      ? shrinkPlan!.actualRemoved
-      : Math.max(0, sourceDuration - outputDuration);
+    const requestedRemoved = removedPlan
+      ? removedPlan.requestedRemoved
+      : Math.max(0, sourceDuration - timelineKept(options.timeline));
+    const actualRemoved = removedPlan
+      ? removedPlan.outputDuration
+      : shrinkPlan
+        ? shrinkPlan.actualRemoved
+        : Math.max(0, sourceDuration - outputDuration);
 
     let outputBytes = outputHighWater;
     if (options.target instanceof BufferTarget && options.target.buffer) {
@@ -279,13 +295,15 @@ export async function exportTimeline(options: ExportOptions): Promise<ExportRepo
       outputDuration,
       requestedRemoved,
       actualRemoved,
-      edgeError: shrinkPlan?.edgeError ?? Math.abs((editPlan?.presentationDuration ?? outputDuration) - outputDuration),
+      edgeError: removedPlan?.snapExtra
+        ?? shrinkPlan?.edgeError
+        ?? Math.abs((editPlan?.presentationDuration ?? outputDuration) - outputDuration),
       packetsCopied,
       packetsReencoded,
       reencodeSeconds: 0,
       heapPeak: heap.peak,
       warnings,
-      windows: shrinkPlan?.windows ?? (editPlan?.windows.map((window) => ({
+      windows: (shrinkPlan ?? removedPlan)?.windows ?? (editPlan?.windows.map((window) => ({
         packetStart: window.packetStart,
         packetEnd: window.packetEnd,
         outputStart: window.mediaStart,

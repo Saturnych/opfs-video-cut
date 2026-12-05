@@ -1,6 +1,14 @@
 import { ALL_FORMATS, EncodedPacketSink, Input } from 'mediabunny';
-import type { Timeline } from '../lib/edl';
-import { planEditList, planShrink, type EditListPlan, type ShrinkPlan } from '../lib/plan';
+import { removedDuration, type Timeline } from '../lib/edl';
+import {
+  planEditList,
+  planRemoved,
+  planShrink,
+  TIME_EPS,
+  type EditListPlan,
+  type RemovedPlan,
+  type ShrinkPlan,
+} from '../lib/plan';
 import { PlanError } from '../lib/errors';
 import { RangeCounter } from '../lib/ranges';
 import { detectBFrames, listKeyframeTimes, probeShrinkIndex } from './keyframes';
@@ -11,6 +19,8 @@ export interface PlanDescription {
   shrinkError: string | null;
   precise: EditListPlan | null;
   preciseError: string | null;
+  removed: RemovedPlan | null;
+  removedError: string | null;
   keyframeCount: number;
   /** PTS ключевых кадров. Нужен дешёвой перемотке, в отчёт не копируется целиком. */
   keyframeTimes: number[];
@@ -44,18 +54,31 @@ export async function describePlans(file: Blob, timeline: Timeline): Promise<Pla
     } catch (error) {
       shrinkError = error instanceof Error ? error.message : String(error);
     }
+    let hasBFrames = false;
     let precise: EditListPlan | null = null;
     let preciseError: string | null = null;
     try {
-      precise = planEditList(timeline, full, await detectBFrames(sink, end / 2));
+      hasBFrames = await detectBFrames(sink, end / 2);
+      precise = planEditList(timeline, full, hasBFrames);
     } catch (error) {
       preciseError = error instanceof PlanError || error instanceof Error ? error.message : String(error);
+    }
+    let removed: RemovedPlan | null = null;
+    let removedError: string | null = null;
+    if (removedDuration(timeline) > TIME_EPS) {
+      try {
+        removed = planRemoved(timeline, full, { hasBFrames });
+      } catch (error) {
+        removedError = error instanceof Error ? error.message : String(error);
+      }
     }
     return {
       shrink,
       shrinkError,
       precise,
       preciseError,
+      removed,
+      removedError,
       keyframeCount: full.times.length,
       keyframeTimes: full.times,
       indexMs,
@@ -73,6 +96,8 @@ function empty(message: string): PlanDescription {
     shrinkError: message,
     precise: null,
     preciseError: message,
+    removed: null,
+    removedError: message,
     keyframeCount: 0,
     keyframeTimes: [],
     indexMs: 0,

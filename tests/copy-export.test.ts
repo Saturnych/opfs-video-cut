@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { BufferTarget, StreamTarget } from 'mediabunny';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { cutMiddle, cutRange, timelineFromSource } from '../src/lib/edl';
+import { PlanError } from '../src/lib/errors';
 import { exportTimeline, packetFingerprint } from '../src/media/export-timeline';
 import { inspectMedia } from '../src/media/inspect';
 
@@ -154,5 +155,64 @@ describe('packet copy export', () => {
     const sourcePacket = await packetFingerprint(source, 1);
     const outputPacket = await packetFingerprint(new Blob([target.buffer!]), 1);
     expect(outputPacket?.hash).toBe(sourcePacket?.hash);
+  });
+
+  it('собирает только вырезанные 2 с и не переписывает исходник', async () => {
+    const source = fileOf(samplePath);
+    const before = statSync(samplePath).size;
+    const target = new BufferTarget();
+    const report = await exportTimeline({
+      file: source,
+      timeline: cutRange(timelineFromSource(12), 5, 7),
+      mode: 'removed',
+      target,
+    });
+    expect(statSync(samplePath).size).toBe(before);
+    expect(report.mode).toBe('removed');
+    expect(report.packetsReencoded).toBe(0);
+    expect(report.outputDuration).toBeCloseTo(2, 2);
+    expect(report.requestedRemoved).toBeCloseTo(2, 2);
+    expect(target.buffer).toBeTruthy();
+    const duration = probeDuration(target.buffer!);
+    expect(duration).toBeGreaterThan(1.7);
+    expect(duration).toBeLessThan(2.4);
+    const sourcePacket = await packetFingerprint(source, 5);
+    const outputPacket = await packetFingerprint(new Blob([target.buffer!]), 0);
+    expect(outputPacket?.hash).toBe(sourcePacket?.hash);
+    expect(outputPacket?.bytes).toBe(sourcePacket?.bytes);
+  });
+
+  it('вне keyframe copy-path удлиняет вырез и оставляет исходник на месте', async () => {
+    const source = fileOf(samplePath);
+    const before = statSync(samplePath).size;
+    const target = new BufferTarget();
+    const report = await exportTimeline({
+      file: source,
+      timeline: cutRange(timelineFromSource(12), 5.5, 7.5),
+      mode: 'removed',
+      target,
+    });
+    expect(statSync(samplePath).size).toBe(before);
+    expect(report.packetsReencoded).toBe(0);
+    expect(report.outputDuration).toBeGreaterThan(2.7);
+    expect(report.outputDuration).toBeLessThan(3.4);
+    expect(report.warnings.some((warning) => warning.includes('не на keyframe'))).toBe(true);
+    const duration = probeDuration(target.buffer!);
+    expect(duration).toBeGreaterThan(2.7);
+    expect(duration).toBeLessThan(3.4);
+  });
+
+  it('без вырезки не пишет файл дырки', async () => {
+    const source = fileOf(samplePath);
+    const before = statSync(samplePath).size;
+    const target = new BufferTarget();
+    await expect(exportTimeline({
+      file: source,
+      timeline: timelineFromSource(12),
+      mode: 'removed',
+      target,
+    })).rejects.toBeInstanceOf(PlanError);
+    expect(statSync(samplePath).size).toBe(before);
+    expect(target.buffer ?? null).toBeFalsy();
   });
 });
