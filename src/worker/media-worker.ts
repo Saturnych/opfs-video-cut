@@ -128,6 +128,8 @@ async function handle(message: RequestMessage): Promise<void> {
           savedToDisk: Boolean(message.handle),
           measuredDuration: checked.duration,
           measuredUniqueBytes: checked.uniqueBytesRead,
+          sinkWrites: opened.sink.writes,
+          sinkBytes: opened.sink.bytes,
         });
       } catch (error) {
         opened.close();
@@ -189,23 +191,39 @@ async function openExportTarget(handle: FileSystemFileHandle | undefined, fileNa
   target: StreamTarget;
   writer: 'sync-access-handle' | 'create-writable';
   handle: FileSystemFileHandle;
+  sink: { writes: number; bytes: number };
   close: () => void;
   released: boolean;
 }> {
   const fileHandle = handle ?? await (await navigator.storage.getDirectory()).getFileHandle(fileName, { create: true });
+  const sink = { writes: 0, bytes: 0 };
   if (!handle) {
-    const sync = await openSyncTarget(fileHandle);
-    return { ...sync, handle: fileHandle, released: false };
+    const sync = await openSyncTarget(fileHandle, sink);
+    return { ...sync, handle: fileHandle, sink, released: false };
   }
   try {
-    const sync = await openSyncTarget(fileHandle);
-    return { ...sync, handle: fileHandle, released: false };
+    const sync = await openSyncTarget(fileHandle, sink);
+    return { ...sync, handle: fileHandle, sink, released: false };
   } catch {
     const writable = await fileHandle.createWritable();
+    const stream = new WritableStream<StreamTargetChunk>({
+      async write(chunk) {
+        sink.writes += 1;
+        sink.bytes += chunk.data.byteLength;
+        await writable.write(chunk);
+      },
+      close() {
+        return writable.close();
+      },
+      abort() {
+        return writable.abort();
+      },
+    });
     return {
-      target: new StreamTarget(writable, { chunked: true, chunkSize: 4 * 1024 * 1024 }),
+      target: new StreamTarget(stream, { chunked: true, chunkSize: 4 * 1024 * 1024 }),
       writer: 'create-writable',
       handle: fileHandle,
+      sink,
       released: false,
       close: () => {
         void writable.abort().catch(() => undefined);
@@ -214,7 +232,7 @@ async function openExportTarget(handle: FileSystemFileHandle | undefined, fileNa
   }
 }
 
-async function openSyncTarget(handle: FileSystemFileHandle): Promise<{
+async function openSyncTarget(handle: FileSystemFileHandle, sink: { writes: number; bytes: number }): Promise<{
   target: StreamTarget;
   writer: 'sync-access-handle';
   close: () => void;
@@ -235,6 +253,8 @@ async function openSyncTarget(handle: FileSystemFileHandle): Promise<{
       if (written !== chunk.data.byteLength) {
         throw new Error(`Sync handle записал ${written} из ${chunk.data.byteLength}`);
       }
+      sink.writes += 1;
+      sink.bytes += written;
       high = Math.max(high, chunk.position + chunk.data.byteLength);
     },
     close,
