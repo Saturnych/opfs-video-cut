@@ -1,0 +1,228 @@
+import { StreamTarget, type StreamTargetChunk } from 'mediabunny';
+import type { Timeline } from '../lib/edl';
+import { exportTimeline, type ExportProgress, type ExportReport } from '../media/export-timeline';
+import { describePlans, type PlanDescription } from '../media/describe';
+import { inspectMedia, type MediaInfo } from '../media/inspect';
+import {
+  createBenchFile,
+  dropBenchFile,
+  syncMidWrite,
+  writableKeepMidWrite,
+  type MidWriteResult,
+} from '../opfs/mid-write';
+
+interface InspectRequest {
+  id: number;
+  type: 'inspect';
+  file: File;
+}
+
+interface ExportRequest {
+  id: number;
+  type: 'export';
+  file: File;
+  timeline: Timeline;
+  mode: 'shrink' | 'precise';
+  handle?: FileSystemFileHandle;
+}
+
+interface PlanRequest {
+  id: number;
+  type: 'plan';
+  file: File;
+  timeline: Timeline;
+}
+
+interface BenchCreateRequest {
+  id: number;
+  type: 'bench-create';
+  bytes: number;
+}
+
+interface BenchWriteRequest {
+  id: number;
+  type: 'bench-sync' | 'bench-writable';
+  payload: number;
+  rounds?: number;
+}
+
+interface BenchDropRequest {
+  id: number;
+  type: 'bench-drop';
+}
+
+type RequestMessage =
+  | InspectRequest
+  | ExportRequest
+  | PlanRequest
+  | BenchCreateRequest
+  | BenchWriteRequest
+  | BenchDropRequest;
+
+const BENCH_NAME = 'mid-write.bin';
+const EXPORT_NAME = 'cut.mp4';
+
+self.onmessage = (event: MessageEvent<RequestMessage>) => {
+  const message = event.data;
+  void handle(message).catch((error: unknown) => {
+    const code = typeof error === 'object' && error && 'code' in error ? String((error as { code: unknown }).code) : undefined;
+    self.postMessage({
+      id: message.id,
+      kind: 'error',
+      message: error instanceof Error ? error.message : String(error),
+      code,
+    });
+  });
+};
+
+async function handle(message: RequestMessage): Promise<void> {
+  switch (message.type) {
+    case 'inspect': {
+      const info = await inspectMedia(message.file);
+      done(message.id, info satisfies MediaInfo);
+      return;
+    }
+    case 'plan': {
+      const description = await describePlans(message.file, message.timeline);
+      done(message.id, description satisfies PlanDescription);
+      return;
+    }
+    case 'export': {
+      const opened = await openExportTarget(message.handle);
+      try {
+        const report = await exportTimeline({
+          file: message.file,
+          timeline: message.timeline,
+          mode: message.mode,
+          target: opened.target,
+          rewriteTail: (position, bytes) => rewriteTail(opened.handle, position, bytes),
+          onProgress: (progress: ExportProgress) => {
+            self.postMessage({ id: message.id, kind: 'progress', progress });
+          },
+        });
+        opened.released = true;
+        const stored = await navigator.storage.getDirectory();
+        const outputHandle = message.handle ?? await stored.getFileHandle(EXPORT_NAME);
+        const outputFile = await outputHandle.getFile();
+        const checked = await inspectMedia(outputFile);
+        done(message.id, {
+          report: report satisfies ExportReport,
+          writer: opened.writer,
+          outputName: message.handle ? (outputFile.name || 'cut.mp4') : EXPORT_NAME,
+          outputBytes: outputFile.size,
+          savedToDisk: Boolean(message.handle),
+          measuredDuration: checked.duration,
+          measuredUniqueBytes: checked.uniqueBytesRead,
+        });
+      } catch (error) {
+        opened.close();
+        throw error;
+      }
+      return;
+    }
+    case 'bench-create': {
+      const created = await createBenchFile(BENCH_NAME, message.bytes, (written) => {
+        self.postMessage({ id: message.id, kind: 'progress', progress: { written, total: message.bytes } });
+      });
+      done(message.id, created);
+      return;
+    }
+    case 'bench-sync': {
+      const result: MidWriteResult = await syncMidWrite(BENCH_NAME, message.payload, message.rounds ?? 5);
+      done(message.id, result);
+      return;
+    }
+    case 'bench-writable': {
+      const result = await writableKeepMidWrite(BENCH_NAME, message.payload);
+      done(message.id, result);
+      return;
+    }
+    case 'bench-drop': {
+      await dropBenchFile(BENCH_NAME);
+      done(message.id, { dropped: true });
+      return;
+    }
+    default:
+      throw new Error('Неизвестная команда worker');
+  }
+}
+
+function done(id: number, result: unknown): void {
+  self.postMessage({ id, kind: 'done', result });
+}
+
+async function rewriteTail(handle: FileSystemFileHandle, position: number, bytes: Uint8Array): Promise<void> {
+  const access = await handle.createSyncAccessHandle();
+  try {
+    const payload = new Uint8Array(bytes.byteLength);
+    payload.set(bytes);
+    const written = access.write(payload, { at: position });
+    if (written !== bytes.byteLength) throw new Error('Sync handle не дописал edit list');
+    access.truncate(position + bytes.byteLength);
+    access.flush();
+  } finally {
+    access.close();
+  }
+}
+
+async function openExportTarget(handle?: FileSystemFileHandle): Promise<{
+  target: StreamTarget;
+  writer: 'sync-access-handle' | 'create-writable';
+  handle: FileSystemFileHandle;
+  close: () => void;
+  released: boolean;
+}> {
+  const fileHandle = handle ?? await (await navigator.storage.getDirectory()).getFileHandle(EXPORT_NAME, { create: true });
+  if (!handle) {
+    const sync = await openSyncTarget(fileHandle);
+    return { ...sync, handle: fileHandle, released: false };
+  }
+  try {
+    const sync = await openSyncTarget(fileHandle);
+    return { ...sync, handle: fileHandle, released: false };
+  } catch {
+    const writable = await fileHandle.createWritable();
+    return {
+      target: new StreamTarget(writable, { chunked: true, chunkSize: 4 * 1024 * 1024 }),
+      writer: 'create-writable',
+      handle: fileHandle,
+      released: false,
+      close: () => {
+        void writable.abort().catch(() => undefined);
+      },
+    };
+  }
+}
+
+async function openSyncTarget(handle: FileSystemFileHandle): Promise<{
+  target: StreamTarget;
+  writer: 'sync-access-handle';
+  close: () => void;
+}> {
+  const access = await handle.createSyncAccessHandle();
+  let high = 0;
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    try { access.truncate(high); } catch { /* файл уже закрыт */ }
+    try { access.flush(); } catch { /* ignore */ }
+    try { access.close(); } catch { /* ignore */ }
+  };
+  const stream = new WritableStream<StreamTargetChunk>({
+    write(chunk) {
+      const written = access.write(chunk.data, { at: chunk.position });
+      if (written !== chunk.data.byteLength) {
+        throw new Error(`Sync handle записал ${written} из ${chunk.data.byteLength}`);
+      }
+      high = Math.max(high, chunk.position + chunk.data.byteLength);
+    },
+    close,
+    abort() { close(); },
+  });
+  return {
+    writer: 'sync-access-handle',
+    target: new StreamTarget(stream, { chunked: true, chunkSize: 4 * 1024 * 1024 }),
+    close,
+  };
+}
