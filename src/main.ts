@@ -17,6 +17,8 @@ import {
   GOP_FRAME_BYTES_PER_PIXEL,
   deviceMemoryGibFrom,
 } from './lib/frame-budget';
+import { clampMark, markGeometry } from './lib/marks';
+import { normalizePeaks } from './lib/waveform';
 import { NOTHING_REMOVED_MESSAGE, TIME_EPS, normalizeKeyframes, preciseFrameRefusal } from './lib/plan';
 import type { PlanDescription } from './media/describe';
 import type { MediaInfo } from './media/inspect';
@@ -53,6 +55,11 @@ const state: {
   removedWarning: string | null;
   bench: string;
   frameRefusal: string | null;
+  markIn: number | null;
+  markOut: number | null;
+  waveformToken: number;
+  waveformStatus: 'idle' | 'loading' | 'ready' | 'empty' | 'unavailable';
+  waveformPeaks: number[];
 } = {
   file: null,
   info: null,
@@ -69,6 +76,11 @@ const state: {
   removedWarning: null,
   bench: '',
   frameRefusal: null,
+  markIn: null,
+  markOut: null,
+  waveformToken: 0,
+  waveformStatus: 'idle',
+  waveformPeaks: [],
 };
 
 let scrub: ScrubState = idleScrub();
@@ -105,16 +117,25 @@ app.innerHTML = `
           <span>Срез EDL <strong data-cut-ms>—</strong></span>
         </div>
         <div class="bar-block">
-          <h2>Исходник</h2>
+          <div class="bar-head">
+            <h2>Исходник</h2>
+            <p class="hint">Клавиши I и O ставят вход и выход. Новый вырез добавляется к прежним.</p>
+          </div>
           <div class="bar" data-source-bar></div>
+          <canvas class="waveform" data-waveform width="640" height="46"></canvas>
+          <p class="waveform-caption" data-waveform-caption></p>
         </div>
         <div class="bar-block">
           <h2>Таймлайн после склейки</h2>
           <div class="bar" data-output-bar></div>
         </div>
-        <div class="toolbar">
-          <label class="field">От, с<input data-range-in type="number" min="0" step="0.001" value="0" /></label>
-          <label class="field">До, с<input data-range-out type="number" min="0" step="0.001" value="10" /></label>
+        <div class="holes-wrap" data-holes-wrap hidden>
+          <h2>Дырки</h2>
+          <ul class="holes" data-holes></ul>
+        </div>
+        <div class="toolbar range-row">
+          <label class="field">Вход, с<input data-range-in type="number" min="0" step="0.001" value="0" /></label>
+          <label class="field">Выход, с<input data-range-out type="number" min="0" step="0.001" value="10" /></label>
           <button type="button" class="quiet" data-cut-range disabled>Вырезать диапазон</button>
         </div>
       </section>
@@ -125,23 +146,36 @@ app.innerHTML = `
         <ul class="warnings" data-warnings></ul>
       </aside>
     </div>
+    <section class="block">
     <h2 class="section-title">Экспорт MP4</h2>
     <p class="note">
       Быстрый путь копирует сжатые пакеты от ближайшего keyframe и не обещает рез до кадра.
       Точный путь тоже копирует пакеты, но с предыдущего keyframe, и прячет лишние кадры
       edit list'ом MP4. WebCodecs-вклейка GOP сюда не входит: энкодер браузера пишет другой SPS.
-      «Скачать hole.mp4» собирает только вырезанный кусок тем же copy-path и не заменяет экспорт
-      того, что осталось. Разрез мимо keyframe удлиняет этот кусок максимум на один GOP с каждого края.
+      «Скачать hole.mp4» собирает все вырезанные куски тем же copy-path и не заменяет экспорт
+      того, что осталось. Разрез мимо keyframe удлиняет каждый кусок максимум на один GOP с каждого края.
     </p>
     <div class="export-row">
-      <label class="check"><input data-precise type="checkbox" /> Точный рез (edit list, без перекодирования)</label>
-      <button type="button" data-export-opfs disabled>Экспорт в OPFS</button>
-      <button type="button" class="quiet" data-export-save disabled>Сохранить как…</button>
-      <button type="button" class="quiet" data-download disabled>Скачать cut.mp4</button>
-      <button type="button" class="quiet" data-download-hole disabled>Скачать hole.mp4</button>
+      <div class="action-group">
+        <p class="group-label">Остаток таймлайна</p>
+        <div class="toolbar">
+          <button type="button" data-export-opfs disabled>Экспорт в OPFS</button>
+          <button type="button" class="quiet" data-export-save disabled>Сохранить как…</button>
+          <button type="button" class="quiet" data-download disabled>Скачать cut.mp4</button>
+        </div>
+        <label class="check"><input data-precise type="checkbox" /> Точный рез (edit list, без перекодирования)</label>
+      </div>
+      <div class="action-group action-group-hole">
+        <p class="group-label">Все вырезанные куски</p>
+        <div class="toolbar">
+          <button type="button" class="download-hole" data-download-hole disabled>Скачать hole.mp4</button>
+        </div>
+      </div>
     </div>
     <p class="note" data-export-status></p>
     <pre data-report hidden></pre>
+    </section>
+    <section class="block">
     <h2 class="section-title">Случайные 5 КБ в середине файла</h2>
     <p class="note">
       Файл создаётся в OPFS. Запись идёт из Dedicated Worker через
@@ -157,6 +191,7 @@ app.innerHTML = `
       <label class="check"><input data-bench-drop type="checkbox" checked /> Удалить файл после замера</label>
     </div>
     <pre data-bench hidden></pre>
+    </section>
     <a
       class="repo-link"
       data-repo
@@ -164,6 +199,7 @@ app.innerHTML = `
       target="_blank"
       rel="noopener noreferrer"
       aria-label="Репозиторий на GitHub"
+      title="Репозиторий на GitHub"
     >
       <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true">
         <path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"/>
@@ -207,6 +243,14 @@ $('[data-cut-range]').addEventListener('click', () => {
   const end = Number($<HTMLInputElement>('[data-range-out]').value);
   applyCut((timeline) => timeline ? cutRange(timeline, start, end) : timeline);
 });
+$('[data-range-in]').addEventListener('input', () => {
+  state.markIn = readMarkInput('[data-range-in]');
+  renderBars();
+});
+$('[data-range-out]').addEventListener('input', () => {
+  state.markOut = readMarkInput('[data-range-out]');
+  renderBars();
+});
 $('[data-export-opfs]').addEventListener('click', () => { void runExport(undefined); });
 $('[data-export-save]').addEventListener('click', () => { void saveAs(); });
 $('[data-download]').addEventListener('click', () => { void downloadCut(); });
@@ -230,11 +274,21 @@ video.addEventListener('seeked', () => {
 video.addEventListener('timeupdate', () => renderTimes());
 
 document.addEventListener('keydown', (event) => {
-  if (event.code !== 'Space') return;
   const target = event.target as HTMLElement | null;
   if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
-  event.preventDefault();
-  togglePlay();
+  if (event.code === 'Space') {
+    event.preventDefault();
+    togglePlay();
+    return;
+  }
+  if (event.metaKey || event.ctrlKey || event.altKey) return;
+  if (event.code === 'KeyI') {
+    event.preventDefault();
+    placeMark('in');
+  } else if (event.code === 'KeyO') {
+    event.preventDefault();
+    placeMark('out');
+  }
 });
 
 function applyCut(change: (timeline: Timeline | null) => Timeline | null): void {
@@ -304,7 +358,10 @@ async function loadFile(file: File): Promise<void> {
   state.file = file;
   state.plan = null;
   clearExports();
+  state.markIn = null;
+  state.markOut = null;
   state.cutMs = null;
+  startWaveform(file);
   if (state.url) URL.revokeObjectURL(state.url);
   state.url = URL.createObjectURL(file);
   video.src = state.url;
@@ -621,6 +678,8 @@ function render(): void {
   const bench = $<HTMLPreElement>('[data-bench]');
   bench.hidden = state.bench.length === 0;
   bench.textContent = state.bench;
+  renderHoles();
+  drawWaveform();
 }
 
 function renderMeta(): void {
@@ -660,8 +719,8 @@ function renderMeta(): void {
 }
 
 function renderBars(): void {
-  const source = $('[data-source-bar]');
-  const output = $('[data-output-bar]');
+  const source = $<HTMLElement>('[data-source-bar]');
+  const output = $<HTMLElement>('[data-output-bar]');
   source.replaceChildren();
   output.replaceChildren();
   if (!state.info || !state.timeline) return;
@@ -684,6 +743,7 @@ function renderBars(): void {
     cursor += length;
   }
   const shown = displayedSourceTime();
+  renderMarks(source, duration);
   source.append(playhead(shown / duration));
   const mapped = mapSourceToTimeline(state.timeline, shown);
   const timelineTime = mapped ?? 0;
@@ -747,6 +807,154 @@ function exportStatus(): string {
 function showError(error: unknown): void {
   state.error = error instanceof Error ? error.message : String(error);
   render();
+}
+
+function placeMark(which: 'in' | 'out'): void {
+  if (!state.info) return;
+  const time = clampMark(displayedSourceTime(), state.info.duration);
+  if (time == null) return;
+  const field = $<HTMLInputElement>(which === 'in' ? '[data-range-in]' : '[data-range-out]');
+  field.value = time.toFixed(3);
+  if (which === 'in') state.markIn = time;
+  else state.markOut = time;
+  render();
+}
+
+function readMarkInput(selector: string): number | null {
+  const raw = $<HTMLInputElement>(selector).value.trim();
+  if (raw === '') return null;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return null;
+  if (!state.info) return value;
+  return clampMark(value, state.info.duration);
+}
+
+function renderMarks(bar: HTMLElement, duration: number): void {
+  const geometry = markGeometry(state.markIn, state.markOut, duration);
+  if (geometry.spanLeft != null && geometry.spanWidth != null) {
+    const span = document.createElement('div');
+    span.className = 'mark-span';
+    span.style.left = `${geometry.spanLeft * 100}%`;
+    span.style.width = `${geometry.spanWidth * 100}%`;
+    bar.append(span);
+  }
+  if (geometry.inRatio != null) bar.append(markTick('in', geometry.inRatio));
+  if (geometry.outRatio != null) bar.append(markTick('out', geometry.outRatio));
+}
+
+function markTick(kind: 'in' | 'out', ratio: number): HTMLDivElement {
+  const node = document.createElement('div');
+  node.className = `mark mark-${kind}`;
+  node.style.left = `${ratio * 100}%`;
+  const label = document.createElement('span');
+  label.textContent = kind === 'in' ? 'вход' : 'выход';
+  node.append(label);
+  return node;
+}
+
+function renderHoles(): void {
+  const wrap = $<HTMLElement>('[data-holes-wrap]');
+  const list = $<HTMLElement>('[data-holes]');
+  const spans = state.timeline ? holes(state.timeline) : [];
+  wrap.hidden = spans.length === 0;
+  list.replaceChildren();
+  for (const span of spans) {
+    const item = document.createElement('li');
+    item.textContent = `${formatTime(span.sourceIn)}–${formatTime(span.sourceOut)}`;
+    list.append(item);
+  }
+}
+
+function startWaveform(file: File): void {
+  const token = state.waveformToken + 1;
+  state.waveformToken = token;
+  state.waveformStatus = 'loading';
+  state.waveformPeaks = [];
+  void backend.waveform(file).then((result) => {
+    if (token !== state.waveformToken) return;
+    if (!result.hasAudio) {
+      state.waveformStatus = 'empty';
+      state.waveformPeaks = [];
+    } else if (result.decoded === 0 || result.peaks.length === 0) {
+      state.waveformStatus = 'unavailable';
+      state.waveformPeaks = [];
+    } else {
+      state.waveformStatus = 'ready';
+      state.waveformPeaks = result.peaks;
+    }
+    render();
+  }).catch(() => {
+    if (token !== state.waveformToken) return;
+    state.waveformStatus = 'unavailable';
+    state.waveformPeaks = [];
+    render();
+  });
+}
+
+function waveformCaption(): string {
+  if (!state.file) return '';
+  if (state.waveformStatus === 'loading') return 'Считаю волну…';
+  if (state.waveformStatus === 'empty') return 'Нет звука';
+  if (state.waveformStatus === 'unavailable') return 'Волна не посчиталась';
+  return '';
+}
+
+function drawWaveform(): void {
+  const canvas = $<HTMLCanvasElement>('[data-waveform]');
+  const caption = $('[data-waveform-caption]');
+  const text = waveformCaption();
+  caption.textContent = text;
+  canvas.setAttribute('aria-label', text || 'Волна звука');
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  if (!(width > 0) || !(height > 0)) return;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const bitmapWidth = Math.max(1, Math.round(width * dpr));
+  const bitmapHeight = Math.max(1, Math.round(height * dpr));
+  if (canvas.width !== bitmapWidth || canvas.height !== bitmapHeight) {
+    canvas.width = bitmapWidth;
+    canvas.height = bitmapHeight;
+  }
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  const theme = getComputedStyle(document.documentElement);
+  const ink = theme.getPropertyValue('--keep').trim() || '#e6d5b6';
+  const muted = theme.getPropertyValue('--line').trim() || '#3d362e';
+  const mid = height / 2;
+  ctx.strokeStyle = muted;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, mid);
+  ctx.lineTo(width, mid);
+  ctx.stroke();
+  const peaks = normalizePeaks(state.waveformPeaks);
+  if (peaks.length > 0) {
+    const gap = 1;
+    const barWidth = Math.max(1, (width - gap * (peaks.length - 1)) / peaks.length);
+    ctx.fillStyle = ink;
+    peaks.forEach((peak, index) => {
+      const barHeight = Math.max(peak > 0 ? 2 : 0, peak * (height - 6));
+      const x = index * (barWidth + gap);
+      ctx.fillRect(x, mid - barHeight / 2, barWidth, barHeight);
+    });
+  }
+  const duration = state.info?.duration ?? 0;
+  if (state.timeline && duration > 0) {
+    ctx.fillStyle = 'rgba(212, 83, 58, 0.28)';
+    for (const hole of holes(state.timeline)) {
+      const x = (hole.sourceIn / duration) * width;
+      const w = ((hole.sourceOut - hole.sourceIn) / duration) * width;
+      ctx.fillRect(x, 0, w, height);
+    }
+  }
+}
+
+const waveformCanvas = $<HTMLCanvasElement>('[data-waveform]');
+if (typeof ResizeObserver !== 'undefined') {
+  const waveformObserver = new ResizeObserver(() => drawWaveform());
+  waveformObserver.observe(waveformCanvas);
 }
 
 render();

@@ -2,6 +2,7 @@ import type { Timeline } from './lib/edl';
 import type { PlanDescription } from './media/describe';
 import type { ExportMode, ExportReport } from './media/export-timeline';
 import type { MediaInfo } from './media/inspect';
+import type { WaveformSample } from './media/waveform';
 import type { MidWriteResult } from './opfs/mid-write';
 
 interface Pending {
@@ -89,6 +90,10 @@ export class EditorBackend {
 
   dropBench(): Promise<{ dropped: boolean }> {
     return this.request({ type: 'bench-drop' });
+  }
+
+  waveform(file: File): Promise<WaveformSample> {
+    return this.request({ type: 'waveform', file });
   }
 
   private request<T>(body: object, onProgress?: (progress: never) => void): Promise<T> {
